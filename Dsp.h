@@ -53,12 +53,21 @@ struct Params {
     bool on = false, dyn = false;
     int type = Bell, chan = Stereo;
     double freq = 1000, gain = 0, q = 0.707, thresh = -24, range = -6, ratio = 4, knee = 6, attack = 10, release = 120;
+    int slope = 0;   // HP/LP: 0..3 = 12..48 dB/oct
 };
+
+inline int stages (int type, int slope) { return type == HighPass || type == LowPass ? slope + 1 : 1; }
+inline double stageQ (double q, int s, int n) {   // Butterworth; Q ajusta la última etapa
+    if (n == 1) return q;
+    const double base = 1.0 / (2 * std::cos ((2 * s + 1) * kPi / (4 * n)));
+    return s == n - 1 ? base * q / 0.7071 : base;
+}
 
 class Band {
 public:
     void prepare (double sampleRate) { fs = sampleRate; reset(); }
-    void reset() { filt[0] = filt[1] = det[0] = det[1] = {}; env = 0; mix = 0; live = 0; first = true; }
+    void reset() { for (auto& st : filt) st[0] = st[1] = {};
+        det[0] = det[1] = {}; env = 0; mix = 0; live = 0; first = true; }
 
     // Procesar en bloques de 32 muestras como máximo. kl/kr = señal de detección.
     void process (float* l, float* r, const float* kl, const float* kr, int n, const Params& p) {
@@ -83,22 +92,25 @@ public:
         }
 
         live = dynDb;
-        const auto c = Coefs::make (p.type, fs, f, gn + dynDb, q);
+        const int ns = stages (p.type, p.slope);
+        Coefs c[4];
+        for (int s = 0; s < ns; ++s) c[s] = Coefs::make (p.type, fs, f, gn + dynDb, stageQ (q, s, ns));
+        auto run = [&] (int ch, double v) { for (int s = 0; s < ns; ++s) v = filt[s][ch].tick (v, c[s]); return v; };
         const double target = p.on ? 1.0 : 0.0, step = 1.0 / (0.005 * fs);
         for (int i = 0; i < n; ++i) {
             mix += std::clamp (target - mix, -step, step);
             double a = l[i], b = r[i];
             const bool ms = p.chan == Mid || p.chan == Side;
             if (ms) { const double m = 0.5 * (a + b), s = 0.5 * (a - b); a = m; b = s; }
-            if (p.chan != Right && p.chan != Side) a += mix * (filt[0].tick (a, c) - a);
-            if (p.chan != Left && p.chan != Mid)   b += mix * (filt[1].tick (b, c) - b);
+            if (p.chan != Right && p.chan != Side) a += mix * (run (0, a) - a);
+            if (p.chan != Left && p.chan != Mid)   b += mix * (run (1, b) - b);
             if (ms) { const double m = a, s = b; a = m + s; b = m - s; }
             l[i] = (float) a; r[i] = (float) b;
         }
     }
     double live = 0;   // ganancia dinámica actual en dB, para la interfaz
 private:
-    Svf filt[2], det[2];
+    Svf filt[4][2], det[2];
     double fs = 48000, f = 1000, gn = 0, q = 0.707, env = 0, mix = 0;
     bool first = true;
 };
